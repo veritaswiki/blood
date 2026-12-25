@@ -468,6 +468,174 @@ priv fn is_break_space(c: u32) -> bool {
     std.text.is_whitespace(std.text.Char(c))
 }
 
+/// Returns `true` for CJK Unified Ideographs, Kana, Hangul Syllables, and fullwidth forms
+/// where line breaking is allowed between adjacent characters subject to kinsoku rules.
+pub fn is_cjk_scalar(c: u32) -> bool {
+    (c >= 0x3040u32 && c <= 0x30FFu32)
+        || (c >= 0x3400u32 && c <= 0x4DBFu32)
+        || (c >= 0x4E00u32 && c <= 0x9FFFu32)
+        || (c >= 0xAC00u32 && c <= 0xD7AFu32)
+        || (c >= 0xF900u32 && c <= 0xFAFFu32)
+        || (c >= 0x20000u32 && c <= 0x2A6DFu32)
+}
+
+/// CJK kinsoku gyoto-kinsoku (避头禁则): characters prohibited at the start of a wrapped line.
+pub fn is_kinsoku_no_start(c: u32) -> bool {
+    c == 0xFF0Cu32 // ，
+        || c == 0x3002u32 // 。
+        || c == 0x3001u32 // 、
+        || c == 0xFF1Bu32 // ；
+        || c == 0xFF1Au32 // ：
+        || c == 0xFF01u32 // ！
+        || c == 0xFF1Fu32 // ？
+        || c == 0xFF09u32 // ）
+        || c == 0x300Bu32 // 》
+        || c == 0x3011u32 // 】
+        || c == 0x300Du32 // 」
+        || c == 0x300Fu32 // 』
+        || c == 0x201Du32 // ”
+        || c == 0x2019u32 // ’
+        || c == 0x3015u32 // 〕
+        || c == 0x2026u32 // …
+        || c == 0x2014u32 // —
+        || c == 0x00B7u32 // ·
+}
+
+/// CJK kinsoku gyomatsu-kinsoku (避尾禁则): opening punctuation prohibited at the end of a line.
+pub fn is_kinsoku_no_end(c: u32) -> bool {
+    c == 0xFF08u32 // （
+        || c == 0x300Au32 // 《
+        || c == 0x3010u32 // 【
+        || c == 0x300Cu32 // 「
+        || c == 0x300Eu32 // 『
+        || c == 0x201Cu32 // “
+        || c == 0x2018u32 // ‘
+        || c == 0x3014u32 // 〔
+}
+
+priv fn is_cjk_cluster_lead(c: u32) -> bool {
+    is_cjk_scalar(c) || is_kinsoku_no_end(c)
+}
+
+/// Result of hit-testing a point `(x, y)` (in raw `Pt64`, 1/64 logical point) against `RichLayout`.
+@derive(Copy, Eq, Hash, Show)
+pub struct RichHit {
+    pub line: u32 = 0
+    pub run_ix: u32 = 0
+    pub item_ix: u32 = 0
+    pub byte_offset: u32 = 0
+    pub byte_len: u32 = 0
+    pub atom_id: u32 = 0
+    pub is_atom: bool = false
+}
+
+/// $O(\log L + \log R)$ point hit-test against a laid-out `RichLayout` in raw `Pt64` coordinates.
+/// Returns the exact UTF-8 scalar byte range within the matched text run, or the matched inline atom.
+pub fn RichLayout.hit_test<M: RichMeasurer>(
+    layout: RichLayout,
+    doc: RichDoc,
+    measurer: M,
+    x: i64,
+    y: i64,
+) -> Option<RichHit> {
+    let line_n: u64 = layout.lines.len()
+    if line_n == 0u64 { return .None }
+    // Binary search for line containing y: lines are non-overlapping and ordered by y.
+    let lo: u64 = 0u64
+    let hi: u64 = line_n
+    let found_line: u64 = line_n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let ln: RichLine = layout.lines[mid]
+        if y < ln.y {
+            hi = mid
+        } else if y >= std.i64.saturating_add(ln.y, ln.height) {
+            lo = mid + 1u64
+        } else {
+            found_line = mid
+            break
+        }
+    }
+    if found_line >= line_n { return .None }
+    let ln: RichLine = layout.lines[found_line]
+    let rs: u64 = ln.run_start.to_u64()
+    let re: u64 = rs + ln.run_len.to_u64()
+    if rs >= re || re > layout.runs.len() { return .None }
+
+    // Find matching run on this line: binary search in LTR order, linear scan for RTL.
+    let found_run: u64 = re
+    if !ln.rtl {
+        let rlo: u64 = rs
+        let rhi: u64 = re
+        while rlo < rhi {
+            let mid: u64 = rlo + (rhi - rlo) / 2u64
+            let r: PositionedRun = layout.runs[mid]
+            if x < r.x {
+                rhi = mid
+            } else if x >= std.i64.saturating_add(r.x, r.width) {
+                rlo = mid + 1u64
+            } else {
+                found_run = mid
+                break
+            }
+        }
+    } else {
+        for idx in rs..re {
+            let r: PositionedRun = layout.runs[idx]
+            if x >= r.x && x < std.i64.saturating_add(r.x, r.width) {
+                found_run = idx
+                break
+            }
+        }
+    }
+    if found_run >= re { return .None }
+    let r: PositionedRun = layout.runs[found_run]
+    if r.is_atom {
+        return .Some(RichHit {
+            line: found_line.to_u32(),
+            run_ix: found_run.to_u32(),
+            item_ix: r.item_ix,
+            byte_offset: 0u32,
+            byte_len: 0u32,
+            atom_id: r.atom_id,
+            is_atom: true,
+        })
+    }
+    let start: u64 = r.byte_start.to_u64()
+    let end: u64 = start + r.byte_len.to_u64()
+    if start >= end || end > doc.text.len() || r.style_ix.to_u64() >= doc.styles.len() {
+        return .Some(RichHit {
+            line: found_line.to_u32(),
+            run_ix: found_run.to_u32(),
+            item_ix: r.item_ix,
+            byte_offset: r.byte_start,
+            byte_len: r.byte_len,
+            atom_id: 0u32,
+            is_atom: false,
+        })
+    }
+    let style: TextStyle = doc.styles[r.style_ix.to_u64()]
+    let local_x: i64 = clamp_nonneg(x - r.x)
+    let (char_start, _) = fit_prefix_of_text(measurer, doc.text, start, end, style, local_x)
+    let hit_start: u64 = if char_start >= end {
+        let prev: u64 = std.text.floor_char_boundary(doc.text, end - 1u64)
+        if prev < start { start } else { prev }
+    } else {
+        char_start
+    }
+    let hit_end: u64 = next_scalar_end(doc.text, hit_start, end)
+    let hit_len: u64 = if hit_end > hit_start { hit_end - hit_start } else { 0u64 }
+    .Some(RichHit {
+        line: found_line.to_u32(),
+        run_ix: found_run.to_u32(),
+        item_ix: r.item_ix,
+        byte_offset: hit_start.to_u32(),
+        byte_len: hit_len.to_u32(),
+        atom_id: 0u32,
+        is_atom: false,
+    })
+}
+
 /// Largest UTF-8 scalar boundary `k` in `start..=end` with `measure(text[start..k]) <= budget`.
 priv fn fit_prefix_of_text<M: RichMeasurer>(
     measurer: M,
@@ -1653,11 +1821,38 @@ pub fn layout_rich<M: RichMeasurer>(
                                 let d0: std.text.Decoded = std.text.decode_char_bounded(doc.text, cur, seg_end)
                                 if d0.len == 0u64 { break }
                                 let want_ws: bool = is_break_space(d0.c)
+                                let is_cjk: bool = !want_ws && is_cjk_cluster_lead(d0.c)
                                 let tok_end: u64 = cur + d0.len
-                                while tok_end < seg_end {
-                                    let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
-                                    if dn.len == 0u64 || is_break_space(dn.c) != want_ws { break }
-                                    tok_end += dn.len
+                                if want_ws {
+                                    while tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || !is_break_space(dn.c) { break }
+                                        tok_end += dn.len
+                                    }
+                                } else if is_cjk {
+                                    let lead_c = d0.c
+                                    while is_kinsoku_no_end(lead_c) && tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || is_break_space(dn.c) { break }
+                                        tok_end += dn.len
+                                        lead_c = dn.c
+                                    }
+                                    while tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || !is_kinsoku_no_start(dn.c) { break }
+                                        tok_end += dn.len
+                                    }
+                                } else {
+                                    while tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || is_break_space(dn.c) || is_cjk_cluster_lead(dn.c) { break }
+                                        tok_end += dn.len
+                                    }
+                                    while tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || !is_kinsoku_no_start(dn.c) { break }
+                                        tok_end += dn.len
+                                    }
                                 }
                                 let tw: i64 = measure_slice(measurer, doc.text, cur, tok_end, style)
                                 let piece = PositionedRun {
@@ -1671,6 +1866,14 @@ pub fn layout_rich<M: RichMeasurer>(
                                     flush_word(doc, measurer, mut out, mut st)
                                     if st.had_more_lines { break }
                                     out.scratch_ws.push(piece)
+                                } else if is_cjk {
+                                    if out.scratch_word.len() > 0u64 {
+                                        flush_word(doc, measurer, mut out, mut st)
+                                        if st.had_more_lines { break }
+                                    }
+                                    out.scratch_word.push(piece)
+                                    flush_word(doc, measurer, mut out, mut st)
+                                    if st.had_more_lines { break }
                                 } else {
                                     out.scratch_word.push(piece)
                                 }

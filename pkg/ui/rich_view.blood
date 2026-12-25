@@ -1,0 +1,186 @@
+/// Read-only rich-text emitter (`View.rich_text`) layering existing `View.paint_rect`,
+/// `StrokeInst` (`ui.CAP_DASH` for dashed underlines), and `View.paint_text` with zero new shaders.
+namespace ui
+
+/// Visual decoration attached to a UTF-8 byte range `[start, start + len)` of a `RichDoc`.
+@derive(Copy)
+pub struct RichDecoration {
+    pub start: u32 = 0u32
+    pub len: u32 = 0u32
+    pub bg: ui.Color = ui.Color.clear()
+    pub underline_color: ui.Color = ui.Color.clear()
+    pub dashed: bool = false
+    pub strikethrough: bool = false
+    pub dash_period: f32 = 4.0
+    pub dash_duty: f32 = 0.5
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn pt64_to_f32(raw: i64) -> f32 {
+    raw.to_f32() / 64.0
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rich_face_for(style: ui.tokens.TextStyle) -> u8 {
+    match style.font {
+        ui.tokens.FontSlot.Mono => ui.FACE_MONO
+        _ => if style.weight >= 650u16 {
+            ui.FACE_BOLD
+        } else if style.weight >= 500u16 {
+            ui.FACE_MEDIUM
+        } else {
+            ui.FACE_REGULAR
+        }
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rich_span_overlaps(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -> bool {
+    if a_len == 0u32 || b_len == 0u32 { return false }
+    let a_end: u64 = a_start.to_u64() + a_len.to_u64()
+    let b_end: u64 = b_start.to_u64() + b_len.to_u64()
+    a_start.to_u64() < b_end && b_start.to_u64() < a_end
+}
+
+/// Emits a laid-out `ui.tokens.RichDoc` into the currently open group using three layers:
+/// 1) Background highlights via `View.paint_rect`,
+/// 2) Solid/dashed (`CAP_DASH`) underlines and strikethroughs via `View.canvas_static`,
+/// 3) Positioned text runs via `View.paint_text`.
+///
+/// `palette` maps `style_ix` to `ui.Color` (falling back to `default_ink` if out of bounds).
+pub fn View.rich_text<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    doc: ui.tokens.RichDoc,
+    layout: ui.tokens.RichLayout,
+    origin_x: f32,
+    origin_y: f32,
+    default_ink: ui.Color,
+    palette: [ui.Color],
+    decorations: [ui.RichDecoration],
+) -> bool {
+    let run_n: u64 = layout.runs.len()
+    let line_n: u64 = layout.lines.len()
+    if run_n == 0u64 || line_n == 0u64 { return true }
+
+    let has_lines: bool = false
+
+    // Layer 1: background highlight rectangles behind text.
+    for ri in 0..run_n {
+        let r: ui.tokens.PositionedRun = layout.runs[ri]
+        if r.is_atom || r.byte_len == 0u32 { continue }
+        let li: u64 = r.line.to_u64()
+        if li >= line_n { continue }
+        let ln: ui.tokens.RichLine = layout.lines[li]
+        let rx: f32 = origin_x + pt64_to_f32(r.x)
+        let ry: f32 = origin_y + pt64_to_f32(ln.y)
+        let rw: f32 = pt64_to_f32(r.width)
+        let rh: f32 = pt64_to_f32(ln.height)
+        if rw <= 0.0 || rh <= 0.0 { continue }
+
+        let style: ui.tokens.TextStyle = if r.style_ix.to_u64() < doc.styles.len() {
+            doc.styles[r.style_ix.to_u64()]
+        } else {
+            ui.tokens.TextStyle {}
+        }
+        if (style.flags & (ui.tokens.TEXT_FLAG_UNDERLINE | ui.tokens.TEXT_FLAG_STRIKETHROUGH)) != 0u8 {
+            has_lines = true
+        }
+        for di in 0..decorations.len {
+            let dec: ui.RichDecoration = decorations[di]
+            if !rich_span_overlaps(r.byte_start, r.byte_len, dec.start, dec.len) { continue }
+            if dec.bg.a > 0.0 {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(rx, ry, rw, rh)
+                    fill: dec.bg
+                    radius: 2.0
+                })
+            }
+            if dec.underline_color.a > 0.0 || dec.strikethrough {
+                has_lines = true
+            }
+        }
+    }
+
+    // Layer 2: solid/dashed (CAP_DASH) underlines and strikethroughs via existing stroke pipeline.
+    if has_lines {
+        let total_w: f32 = std.num.max<f32>(1.0, pt64_to_f32(layout.total_width) + origin_x + 4.0)
+        let total_h: f32 = std.num.max<f32>(1.0, pt64_to_f32(layout.total_height) + origin_y + 4.0)
+        v.canvas_static(key, ui.Size { w: total_w, h: total_h }) { mut ctx =>
+            for ri in 0..run_n {
+                let r: ui.tokens.PositionedRun = layout.runs[ri]
+                if r.is_atom || r.byte_len == 0u32 { continue }
+                let li: u64 = r.line.to_u64()
+                if li >= line_n { continue }
+                let ln: ui.tokens.RichLine = layout.lines[li]
+                let rx: f32 = origin_x + pt64_to_f32(r.x)
+                let rw: f32 = pt64_to_f32(r.width)
+                let base_y: f32 = origin_y + pt64_to_f32(ln.baseline_y)
+                let mid_y: f32 = origin_y + pt64_to_f32(ln.y) + pt64_to_f32(ln.height) * 0.52
+                if rw <= 0.0 { continue }
+
+                let style_ix: u64 = r.style_ix.to_u64()
+                let style: ui.tokens.TextStyle = if style_ix < doc.styles.len() { doc.styles[style_ix] } else { ui.tokens.TextStyle {} }
+                let ink: ui.Color = if style_ix < palette.len { palette[style_ix] } else { default_ink }
+
+                if (style.flags & ui.tokens.TEXT_FLAG_UNDERLINE) != 0u8 {
+                    let st = ui.canvas.StrokeStyle { width: 1.0, ink }
+                    ctx.line(ui.canvas.Pt.new(rx, base_y + 2.0), ui.canvas.Pt.new(rx + rw, base_y + 2.0), st)
+                }
+                if (style.flags & ui.tokens.TEXT_FLAG_STRIKETHROUGH) != 0u8 {
+                    let st = ui.canvas.StrokeStyle { width: 1.0, ink }
+                    ctx.line(ui.canvas.Pt.new(rx, mid_y), ui.canvas.Pt.new(rx + rw, mid_y), st)
+                }
+                for di in 0..decorations.len {
+                    let dec: ui.RichDecoration = decorations[di]
+                    if !rich_span_overlaps(r.byte_start, r.byte_len, dec.start, dec.len) { continue }
+                    if dec.underline_color.a > 0.0 {
+                        let st = ui.canvas.StrokeStyle {
+                            width: 1.5
+                            ink: dec.underline_color
+                            dash_period: if dec.dashed { dec.dash_period } else { 0.0 }
+                            dash_duty: if dec.dashed { dec.dash_duty } else { 1.0 }
+                            caps: if dec.dashed { ui.CAP_DASH } else { 0u32 }
+                        }
+                        ctx.line(ui.canvas.Pt.new(rx, base_y + 2.5), ui.canvas.Pt.new(rx + rw, base_y + 2.5), st)
+                    }
+                    if dec.strikethrough {
+                        let st = ui.canvas.StrokeStyle { width: 1.0, ink }
+                        ctx.line(ui.canvas.Pt.new(rx, mid_y), ui.canvas.Pt.new(rx + rw, mid_y), st)
+                    }
+                }
+            }
+        }
+    }
+
+    // Layer 3: positioned text runs via View.paint_text.
+    let doc_bytes: u64 = doc.text.len()
+    for ri in 0..run_n {
+        let r: ui.tokens.PositionedRun = layout.runs[ri]
+        if r.is_atom || r.byte_len == 0u32 { continue }
+        let li: u64 = r.line.to_u64()
+        if li >= line_n { continue }
+        let b0: u64 = r.byte_start.to_u64()
+        let b1: u64 = b0 + r.byte_len.to_u64()
+        if b1 > doc_bytes { continue }
+        let ln: ui.tokens.RichLine = layout.lines[li]
+        let style_ix: u64 = r.style_ix.to_u64()
+        let style: ui.tokens.TextStyle = if style_ix < doc.styles.len() { doc.styles[style_ix] } else { ui.tokens.TextStyle {} }
+        let ink: ui.Color = if style_ix < palette.len { palette[style_ix] } else { default_ink }
+        let pt_size: f32 = std.num.max<f32>(1.0, pt64_to_f32(style.size.raw))
+        let font: ui.Font = ui.Font.sized(pt_size, rich_face_for(style))
+        let rx: f32 = origin_x + pt64_to_f32(r.x)
+        let ry: f32 = origin_y + pt64_to_f32(ln.y)
+        let rw: f32 = pt64_to_f32(r.width)
+        let rh: f32 = pt64_to_f32(ln.height)
+        let _ = v.paint_text(doc.text[b0..b1], ui.PaintText {
+            at: ui.Rect.new(rx, ry, rw, rh)
+            color: ink
+            font
+        })
+    }
+    true
+}

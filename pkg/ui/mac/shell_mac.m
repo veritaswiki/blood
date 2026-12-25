@@ -3246,13 +3246,85 @@ static uint64_t blood_ui_poll_impl(
                             });
                         }
                     } else if (t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged) {
-                        bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
-                        if (!over_overlay) {
+                        NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                        if (hit_sibling) {
                             end_shell_borrow(dst);
                             dst = NULL;
                             tl_live_poll.in_appkit_send = true;
                             [NSApp sendEvent:e];
                             tl_live_poll.in_appkit_send = false;
+                        } else if (dst->metal_view) {
+                            dst->pointer_on_sibling = false;
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            uint32_t ev_kind = (t == NSEventTypeRightMouseDown) ? 4u : (t == NSEventTypeRightMouseUp ? 5u : 3u);
+                            uint32_t mods = translate_mods(e.modifierFlags) | (UI_BTN_RIGHT << UI_BTN_SHIFT);
+                            inbox_push(dst, (HostEvent){
+                                .kind = ev_kind,
+                                .mods = mods,
+                                .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                .t_ns = ts,
+                            });
+                        }
+                    } else if ((t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged) && e.buttonNumber == 2) {
+                        NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                        if (hit_sibling) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else if (dst->metal_view) {
+                            dst->pointer_on_sibling = false;
+                            NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                            uint32_t ev_kind = (t == NSEventTypeOtherMouseDown) ? 4u : (t == NSEventTypeOtherMouseUp ? 5u : 3u);
+                            uint32_t mods = translate_mods(e.modifierFlags) | (UI_BTN_MIDDLE << UI_BTN_SHIFT);
+                            inbox_push(dst, (HostEvent){
+                                .kind = ev_kind,
+                                .mods = mods,
+                                .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                .t_ns = ts,
+                            });
+                        }
+                    } else if (t == NSEventTypeMagnify) {
+                        NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                        if (hit_sibling) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else {
+                            if (dst->metal_view) {
+                                dst->pointer_on_sibling = false;
+                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 3u,
+                                    .mods = translate_mods(e.modifierFlags),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                            }
+                            uint32_t phase = encode_scroll_phase(e.phase);
+                            double mag_q16 = e.magnification * 65536.0;
+                            if (!isfinite(mag_q16)) mag_q16 = 0.0;
+                            if (mag_q16 > 2147483647.0) mag_q16 = 2147483647.0;
+                            if (mag_q16 < -2147483648.0) mag_q16 = -2147483648.0;
+                            inbox_push(dst, (HostEvent){
+                                .kind = UI_EV_MAGNIFY,
+                                .mods = translate_mods(e.modifierFlags) | ((phase << UI_MAGNIFY_PHASE_SHIFT) & UI_MAGNIFY_PHASE_MASK),
+                                .a = (int32_t)lround(mag_q16),
+                                .b = (int32_t)phase,
+                                .t_ns = ts,
+                            });
                         }
                     } else if (t == NSEventTypeKeyDown && shell_key_goes_to_sibling(dst, has_sibling, overlay_active)) {
                         bool pass_close = dst->tabbed;

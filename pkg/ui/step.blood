@@ -97,6 +97,13 @@ pub enum Input {
         momentum_phase: ui.ScrollPhase = ui.ScrollPhase.None
         precise: bool = false
     }
+    /// Trackpad pinch/magnify gesture at `(x, y)` with fractional scale `delta` (e.g. `+0.1` = +10%).
+    Magnify {
+        x: f32
+        y: f32
+        delta: f32
+        phase: ui.ScrollPhase = ui.ScrollPhase.None
+    }
     /// A trackpad scroll: precise, rubber-banded past the ends, springing back.
     Pan { x: f32, y: f32, dy: f32 }
     Key { key: ui.KeyIn, mods: ui.Mods = ui.Mods {} }
@@ -1983,6 +1990,7 @@ priv fn clone_input(ev: ui.Input) -> ui.Input {
         ui.Input.Down { x, y } => ui.Input.Down { x, y }
         ui.Input.Up { x, y } => ui.Input.Up { x, y }
         ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise } => ui.Input.Wheel { x, y, dy, dx, phase, momentum_phase, precise }
+        ui.Input.Magnify { x, y, delta, phase } => ui.Input.Magnify { x, y, delta, phase }
         ui.Input.Pan { x, y, dy } => ui.Input.Pan { x, y, dy }
         ui.Input.Key { key, mods } => ui.Input.Key { key, mods }
         ui.Input.Preedit { text, cursor_start, cursor_end } => ui.Input.Preedit { text: text.clone(), cursor_start, cursor_end }
@@ -2879,6 +2887,16 @@ fn InputDriver.begin_input_with_meta<Msg: std.Clone>(mut w: ui.Scene<Msg>, ev: u
             if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
                 w.input_stashed = .Some(clone_input(ev))
                 let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Wheel { dx, dy, precise }, x, y, rect, meta.mods, meta.time_ns))
+                return (move d, move pr)
+            }
+            let plan = ui.input_begin(mut w, ev, serial)
+            let p = apply_input_plan(mut d, mut w, move plan)
+            return (move d, move p)
+        }
+        ui.Input.Magnify { x, y, delta, phase } => {
+            if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some((p, rect, _)) {
+                w.input_stashed = .Some(clone_input(ev))
+                let pr = start_probe(mut d, mut w, p.target.owner.key, .Wheel { x, y }, make_pos_ev(.Magnify { delta, phase }, x, y, rect, meta.mods, meta.time_ns))
                 return (move d, move pr)
             }
             let plan = ui.input_begin(mut w, ev, serial)
@@ -4156,6 +4174,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             (need, .Done)
         }
         ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
+        ui.Input.Magnify { .. } => (.Idle, .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {
             let reveal = w.eph.pointer_focus

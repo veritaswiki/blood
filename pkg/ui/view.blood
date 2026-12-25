@@ -1678,6 +1678,8 @@ pub enum InputKind {
     Leave
     /// Wheel or trackpad scroll (`+dx` right, `+dy` down; `precise` is true for point-precise devices).
     Wheel { dx: f32, dy: f32, precise: bool }
+    /// Trackpad pinch/magnify gesture (`delta` is fractional scale change around pointer `(x, y)`).
+    Magnify { delta: f32, phase: ui.ScrollPhase }
     /// Key pressed while this node holds keyboard focus (`repeat` is true on OS auto-repeat).
     /// Named keys (including `Space`, `Tab`, `Enter`, and `Backspace`) and shortcut chords arrive here rather than as `Text`.
     Key { key: ui.KeyIn, repeat: bool }

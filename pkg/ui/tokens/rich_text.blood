@@ -517,6 +517,34 @@ priv fn is_cjk_cluster_lead(c: u32) -> bool {
     is_cjk_scalar(c) || is_kinsoku_no_end(c)
 }
 
+priv fn scratch_last_scalar(doc: RichDoc, scratch: Vec<PositionedRun>) -> u32 {
+    let n: u64 = scratch.len()
+    if n == 0u64 { return 0u32 }
+    let r: PositionedRun = scratch[n - 1u64]
+    if r.is_atom || r.byte_len == 0u32 { return 0u32 }
+    let start: u64 = r.byte_start.to_u64()
+    let end: u64 = start + r.byte_len.to_u64()
+    if end == 0u64 || end > doc.text.len() { return 0u32 }
+    let prev: u64 = std.text.floor_char_boundary(doc.text, end - 1u64)
+    if prev < start { return 0u32 }
+    std.text.decode_char_bounded(doc.text, prev, end).c
+}
+
+priv fn scratch_ends_no_end(doc: RichDoc, scratch: Vec<PositionedRun>) -> bool {
+    let c: u32 = scratch_last_scalar(doc, scratch)
+    c != 0u32 && is_kinsoku_no_end(c)
+}
+
+priv fn scratch_ends_cjk_breakable(doc: RichDoc, scratch: Vec<PositionedRun>) -> bool {
+    let c: u32 = scratch_last_scalar(doc, scratch)
+    c != 0u32 && (is_cjk_scalar(c) || is_kinsoku_no_start(c))
+}
+
+priv fn scratch_ends_atom(scratch: Vec<PositionedRun>) -> bool {
+    let n: u64 = scratch.len()
+    n > 0u64 && scratch[n - 1u64].is_atom
+}
+
 /// Result of hit-testing a point `(x, y)` (in raw `Pt64`, 1/64 logical point) against `RichLayout`.
 @derive(Copy, Eq, Hash, Show)
 pub struct RichHit {
@@ -1451,8 +1479,17 @@ priv fn flush_word<M: RichMeasurer>(
     for i in 0..wn {
         if st.had_more_lines { break }
         let r: PositionedRun = out.scratch_word[i]
-        let rs: u64 = r.byte_start.to_u64()
-        place_text_anywhere(doc, measurer, mut out, mut st, r.item_ix, rs, rs + r.byte_len.to_u64(), r.style_ix)
+        if r.is_atom {
+            let w: i64 = clamp_nonneg(r.width)
+            if st.line_has_content && std.i64.saturating_add(st.cur_w, w) > st.limit {
+                finish_line(doc, measurer, mut out, mut st, false, .Soft)
+            }
+            if !st.line_has_content && reached_line_cap(out, mut st) { break }
+            append_scratch_run(doc, measurer, mut out, mut st, r)
+        } else {
+            let rs: u64 = r.byte_start.to_u64()
+            place_text_anywhere(doc, measurer, mut out, mut st, r.item_ix, rs, rs + r.byte_len.to_u64(), r.style_ix)
+        }
     }
     out.scratch_word.clear()
 }
@@ -1793,22 +1830,18 @@ pub fn layout_rich<M: RichMeasurer>(
                 if st.had_more_lines { break }
                 match doc.items[i] {
                     RichItem.Atom { atom } => {
-                        flush_word(doc, measurer, mut out, mut st)
-                        if st.had_more_lines { break }
-                        let w: i64 = clamp_nonneg(atom.width)
-                        let fitted: i64 = preview_pending_width(doc, measurer, out, st, false, w, true)
-                        if (!st.line_has_content && out.scratch_ws.len() == 0u64) || fitted <= st.limit {
-                            if !st.line_has_content && reached_line_cap(out, mut st) { break }
-                            emit_pending_ws(doc, measurer, mut out, mut st)
-                            append_atom_run(mut out, mut st, i.to_u32(), atom)
-                        } else {
-                            out.scratch_ws.clear()
-                            if st.line_has_content {
-                                finish_line(doc, measurer, mut out, mut st, false, .Soft)
-                            }
-                            if reached_line_cap(out, mut st) { break }
-                            append_atom_run(mut out, mut st, i.to_u32(), atom)
+                        if out.scratch_word.len() > 0u64 && !scratch_ends_no_end(doc, out.scratch_word) {
+                            flush_word(doc, measurer, mut out, mut st)
+                            if st.had_more_lines { break }
                         }
+                        let w: i64 = clamp_nonneg(atom.width)
+                        out.scratch_word.push(PositionedRun {
+                            width: w,
+                            item_ix: i.to_u32(),
+                            atom_id: atom.id,
+                            style_ix: atom.style_ix,
+                            is_atom: true,
+                        })
                     }
                     RichItem.Text { span } => {
                         let style: TextStyle = doc.styles[span.style_ix.to_u64()]
@@ -1821,12 +1854,19 @@ pub fn layout_rich<M: RichMeasurer>(
                                 let d0: std.text.Decoded = std.text.decode_char_bounded(doc.text, cur, seg_end)
                                 if d0.len == 0u64 { break }
                                 let want_ws: bool = is_break_space(d0.c)
-                                let is_cjk: bool = !want_ws && is_cjk_cluster_lead(d0.c)
+                                let starts_no_start: bool = !want_ws && is_kinsoku_no_start(d0.c)
+                                let is_cjk: bool = !want_ws && !starts_no_start && is_cjk_cluster_lead(d0.c)
                                 let tok_end: u64 = cur + d0.len
                                 if want_ws {
                                     while tok_end < seg_end {
                                         let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
                                         if dn.len == 0u64 || !is_break_space(dn.c) { break }
+                                        tok_end += dn.len
+                                    }
+                                } else if starts_no_start {
+                                    while tok_end < seg_end {
+                                        let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
+                                        if dn.len == 0u64 || !is_kinsoku_no_start(dn.c) { break }
                                         tok_end += dn.len
                                     }
                                 } else if is_cjk {
@@ -1845,7 +1885,7 @@ pub fn layout_rich<M: RichMeasurer>(
                                 } else {
                                     while tok_end < seg_end {
                                         let dn: std.text.Decoded = std.text.decode_char_bounded(doc.text, tok_end, seg_end)
-                                        if dn.len == 0u64 || is_break_space(dn.c) || is_cjk_cluster_lead(dn.c) { break }
+                                        if dn.len == 0u64 || is_break_space(dn.c) || is_cjk_cluster_lead(dn.c) || is_kinsoku_no_start(dn.c) { break }
                                         tok_end += dn.len
                                     }
                                     while tok_end < seg_end {
@@ -1866,15 +1906,19 @@ pub fn layout_rich<M: RichMeasurer>(
                                     flush_word(doc, measurer, mut out, mut st)
                                     if st.had_more_lines { break }
                                     out.scratch_ws.push(piece)
+                                } else if starts_no_start {
+                                    out.scratch_word.push(piece)
                                 } else if is_cjk {
-                                    if out.scratch_word.len() > 0u64 {
+                                    if out.scratch_word.len() > 0u64 && !scratch_ends_no_end(doc, out.scratch_word) {
                                         flush_word(doc, measurer, mut out, mut st)
                                         if st.had_more_lines { break }
                                     }
                                     out.scratch_word.push(piece)
-                                    flush_word(doc, measurer, mut out, mut st)
-                                    if st.had_more_lines { break }
                                 } else {
+                                    if out.scratch_word.len() > 0u64 && (scratch_ends_cjk_breakable(doc, out.scratch_word) || scratch_ends_atom(out.scratch_word)) {
+                                        flush_word(doc, measurer, mut out, mut st)
+                                        if st.had_more_lines { break }
+                                    }
                                     out.scratch_word.push(piece)
                                 }
                                 cur = tok_end

@@ -47,8 +47,8 @@ priv fn rich_span_overlaps(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -
 
 /// Emits a laid-out `ui.tokens.RichDoc` into the currently open group using three layers:
 /// 1) Background highlights via `View.paint_rect`,
-/// 2) Solid/dashed (`CAP_DASH`) underlines and strikethroughs via `View.canvas_static`,
-/// 3) Positioned text runs via `View.paint_text`.
+/// 2) Positioned text runs via `View.paint_text` (emitted before any child node so `View.paint_group` succeeds),
+/// 3) Solid/dashed (`CAP_DASH`) underlines and strikethroughs via `View.canvas_static`.
 ///
 /// `palette` maps `style_ix` to `ui.Color` (falling back to `default_ink` if out of bounds).
 pub fn View.rich_text<Msg>(
@@ -68,7 +68,7 @@ pub fn View.rich_text<Msg>(
 
     let has_lines: bool = false
 
-    // Layer 1: background highlight rectangles behind text.
+    // Layer 1: background highlight rectangles behind text (must precede any child node).
     for ri in 0..run_n {
         let r: ui.tokens.PositionedRun = layout.runs[ri]
         if r.is_atom || r.byte_len == 0u32 { continue }
@@ -105,7 +105,50 @@ pub fn View.rich_text<Msg>(
         }
     }
 
-    // Layer 2: solid/dashed (CAP_DASH) underlines and strikethroughs via existing stroke pipeline.
+    // Layer 2: positioned text runs via View.paint_text (must also precede child canvas_static).
+    // Align each run's rect vertically from `r.y` (= `ln.baseline_y - eff_ascent`) so mixed sizes
+    // and lines containing taller inline atoms share `ln.baseline_y` under Metal's single_line_origin.
+    let doc_bytes: u64 = doc.text.len()
+    for ri in 0..run_n {
+        let r: ui.tokens.PositionedRun = layout.runs[ri]
+        if r.is_atom || r.byte_len == 0u32 { continue }
+        let li: u64 = r.line.to_u64()
+        if li >= line_n { continue }
+        let b0: u64 = r.byte_start.to_u64()
+        let b1: u64 = b0 + r.byte_len.to_u64()
+        if b1 > doc_bytes { continue }
+        let ln: ui.tokens.RichLine = layout.lines[li]
+        let style_ix: u64 = r.style_ix.to_u64()
+        let style: ui.tokens.TextStyle = if style_ix < doc.styles.len() { doc.styles[style_ix] } else { ui.tokens.TextStyle {} }
+        let ink: ui.Color = if style_ix < palette.len { palette[style_ix] } else { default_ink }
+        let pt_size: f32 = std.num.max<f32>(1.0, pt64_to_f32(style.size.raw))
+        let font: ui.Font = ui.Font.sized(pt_size, rich_face_for(style))
+        let rx: f32 = origin_x + pt64_to_f32(r.x)
+        let run_asc: f32 = pt64_to_f32(ln.baseline_y - r.y)
+        let run_h: f32 = if style.line_height.raw > 0i64 {
+            pt64_to_f32(style.line_height.raw)
+        } else {
+            let line_desc: f32 = pt64_to_f32(ln.descent)
+            let est_desc: f32 = std.num.min<f32>(line_desc, run_asc * 0.255)
+            std.num.max<f32>(1.0, run_asc + est_desc)
+        }
+        let ry: f32 = origin_y + pt64_to_f32(r.y)
+        let max_single_h: f32 = pt_size * 2.1
+        if run_h > max_single_h {
+            let trim: f32 = (run_h - max_single_h) * 0.5
+            ry = ry + trim
+            run_h = max_single_h
+        }
+        // Add +2.0 pt slack to paint_text width so float rounding never triggers Metal's ellipsis truncation.
+        let rw: f32 = pt64_to_f32(r.width) + 2.0
+        let _ = v.paint_text(doc.text[b0..b1], ui.PaintText {
+            at: ui.Rect.new(rx, ry, rw, run_h)
+            color: ink
+            font
+        })
+    }
+
+    // Layer 3: solid/dashed (CAP_DASH) underlines and strikethroughs via existing stroke pipeline.
     if has_lines {
         let total_w: f32 = std.num.max<f32>(1.0, pt64_to_f32(layout.total_width) + origin_x + 4.0)
         let total_h: f32 = std.num.max<f32>(1.0, pt64_to_f32(layout.total_height) + origin_y + 4.0)
@@ -154,33 +197,6 @@ pub fn View.rich_text<Msg>(
                 }
             }
         }
-    }
-
-    // Layer 3: positioned text runs via View.paint_text.
-    let doc_bytes: u64 = doc.text.len()
-    for ri in 0..run_n {
-        let r: ui.tokens.PositionedRun = layout.runs[ri]
-        if r.is_atom || r.byte_len == 0u32 { continue }
-        let li: u64 = r.line.to_u64()
-        if li >= line_n { continue }
-        let b0: u64 = r.byte_start.to_u64()
-        let b1: u64 = b0 + r.byte_len.to_u64()
-        if b1 > doc_bytes { continue }
-        let ln: ui.tokens.RichLine = layout.lines[li]
-        let style_ix: u64 = r.style_ix.to_u64()
-        let style: ui.tokens.TextStyle = if style_ix < doc.styles.len() { doc.styles[style_ix] } else { ui.tokens.TextStyle {} }
-        let ink: ui.Color = if style_ix < palette.len { palette[style_ix] } else { default_ink }
-        let pt_size: f32 = std.num.max<f32>(1.0, pt64_to_f32(style.size.raw))
-        let font: ui.Font = ui.Font.sized(pt_size, rich_face_for(style))
-        let rx: f32 = origin_x + pt64_to_f32(r.x)
-        let ry: f32 = origin_y + pt64_to_f32(ln.y)
-        let rw: f32 = pt64_to_f32(r.width)
-        let rh: f32 = pt64_to_f32(ln.height)
-        let _ = v.paint_text(doc.text[b0..b1], ui.PaintText {
-            at: ui.Rect.new(rx, ry, rw, rh)
-            color: ink
-            font
-        })
     }
     true
 }

@@ -1856,7 +1856,18 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     double y = isfinite(c.y) ? (double)c.y : 0.0;
     double w = (isfinite(c.w) && c.w > 0.0f) ? (double)c.w : 1.0;
     double h = (isfinite(c.h) && c.h > 0.0f) ? (double)c.h : 16.0;
-    NSRect vr = NSMakeRect(x * (double)ui_sc, y * (double)ui_sc, w * (double)ui_sc, h * (double)ui_sc);
+    double vx = x * (double)ui_sc;
+    double vy = y * (double)ui_sc;
+    double vw = w * (double)ui_sc;
+    double vh = h * (double)ui_sc;
+    NSRect bounds = self.bounds;
+    if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+        if (vx < bounds.origin.x) vx = bounds.origin.x;
+        if (vx > bounds.origin.x + bounds.size.width - 1.0) vx = bounds.origin.x + bounds.size.width - 1.0;
+        if (vy < bounds.origin.y) vy = bounds.origin.y;
+        if (vy > bounds.origin.y + bounds.size.height - 1.0) vy = bounds.origin.y + bounds.size.height - 1.0;
+    }
+    NSRect vr = NSMakeRect(vx, vy, vw, vh);
     if (!self.window) return vr;
     NSRect wr = [self convertRect:vr toView:nil];
     return [self.window convertRectToScreen:wr];

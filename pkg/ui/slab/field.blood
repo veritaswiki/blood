@@ -225,8 +225,24 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
         let at = shown.presented[i]
-        if !(f.kind is .SingleLine) { continue }
         let st = shown.style[i]
+        if !(f.kind is .SingleLine) {
+            if !f.read_only && eph.focus == f.id {
+                let tr_ml = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+                let text_at_ml = decl.text_at[i]
+                let bytes_ml: [u8] = decl.bytes.view_of()
+                let sel_a = field_clamp_u32(f.selection.anchor.to_u32(), f.value_len)
+                let sel_c = field_clamp_u32(f.selection.caret.to_u32(), f.value_len)
+                let lo_ml = if sel_a <= sel_c { sel_a } else { sel_c }
+                let hi_ml = if sel_a <= sel_c { sel_c } else { sel_a }
+                let u16_lo = ui.edit_utf16(bytes_ml, text_at_ml.to_u64(), lo_ml.to_u64(), lo_ml.to_u64())
+                let u16_hi = if lo_ml == hi_ml { u16_lo } else { ui.edit_utf16(bytes_ml, text_at_ml.to_u64(), hi_ml.to_u64(), hi_ml.to_u64()) }
+                let lh = if decl.font[i].effective_pt() > 0.0 { decl.font[i].effective_pt() * 1.35 } else { 18.0 }
+                let h_ml = if tr_ml.h > 0.0 && tr_ml.h < lh { tr_ml.h } else { lh }
+                shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(tr_ml.x, tr_ml.y, 1.5, h_ml), u16_lo, u16_hi)
+            }
+            continue
+        }
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
         let value_len = f.value_len

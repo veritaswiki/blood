@@ -2414,6 +2414,13 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
     .None
 }
 
+/// Declares an explicit IME caret/selection anchor for custom multi-line or rich editors.
+/// Takes precedence over single-line `shown.ime_cursor` in `ShellCore.encode` when `cursor.active != 0`.
+@budget(max_heap_allocs: 0)
+pub fn View.ime_target<Msg>(mut v: ui.View<Msg>, cursor: ui.ImeCursor) {
+    v.decl.custom_ime_cursor = cursor
+}
+
 /// Declares a single-line text field bound to caller-owned `ui.TextField` `f`.
 /// Accepts bare `fn` pointers as well as inline and capturing closures. No function or message
 /// slot is retained in the field route.

@@ -1,0 +1,247 @@
+/// Contract tests for `View.rich_text` (`pkg/ui/rich_view.blood`):
+/// emit ordering (`paint_rect` -> `paint_text` -> `canvas_static`), baseline alignment across
+/// mixed sizes / inline atoms, +2 pt width slack, solid/dashed `CAP_DASH` underlines & strikethroughs,
+/// and empty-layout handling.
+namespace ui.rich_view_tests
+
+@derive(Copy)
+priv struct RichApp {
+    with_lines: bool = true
+    mixed_sizes: bool = false
+}
+
+priv fn white() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+priv fn accent() -> ui.Color { ui.Color.srgb(90u8, 160u8, 255u8, 1.0) }
+priv fn hl_bg() -> ui.Color { ui.Color.srgb(255u8, 220u8, 80u8, 0.35) }
+
+priv fn test_measurer() -> ui.tokens.FixedMeasurer {
+    ui.tokens.FixedMeasurer.new(
+        640i64,
+        ui.tokens.RichFontMetrics {
+            ascent: 768i64,
+            descent: 256i64,
+            leading: 0i64,
+            cap_height: 576i64,
+            x_height: 448i64,
+        },
+    )
+}
+
+priv fn step_encode(
+    mut w: ui.Scene<u64>,
+    app: RichApp,
+    draw: |RichApp, mut ui.View<u64>| -> () from { draw },
+) -> ui.engine.FrameBuffers {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, draw)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv fn run_text(bytes: [u8], r: ui.engine.TextRun) -> str {
+    let off = r.byte_off.to_u64()
+    let len = r.byte_len.to_u64()
+    std.text.from_utf8_lossy(bytes[off .. off + len])
+}
+
+test "View.rich_text emits paint_rect and paint_text before canvas_static underlines and preserves +2pt width slack" {
+    let w = ui.Scene.new<u64>(240.0, 100.0)
+    let app = RichApp { with_lines: true }
+
+    let fb = step_encode(mut w, app, |s, mut v| {
+        let doc = ui.tokens.RichDoc.new()
+        let .Ok(s0) = doc.push_style(ui.tokens.TextStyle { size: ui.tokens.Pt64.from_pt(14), wrap: .Words }) else { return }
+        let .Ok(s1) = doc.push_style(ui.tokens.TextStyle {
+            size: ui.tokens.Pt64.from_pt(14),
+            weight: 700u16,
+            wrap: .Words,
+            flags: ui.tokens.TEXT_FLAG_STRIKETHROUGH,
+        }) else { return }
+        let _ = doc.push_text("hello ", s0)
+        let _ = doc.push_text("world", s1)
+        let layout = ui.tokens.RichLayout.new()
+        let _ = ui.tokens.layout_rich(doc, 12800i64, test_measurer(), mut layout)
+
+        let palette: [ui.Color; 2] = [white(), accent()]
+        let decs: [ui.RichDecoration; 1] = [ui.RichDecoration {
+            start: 0u32,
+            len: 5u32,
+            bg: hl_bg(),
+            underline_color: accent(),
+            dashed: s.with_lines,
+            dash_period: 6.0,
+            dash_duty: 0.5,
+        }]
+        v.stack("box", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            assert v.rich_text("rich_lines", doc, layout, 4.0, 6.0, white(), palette, decs)
+        })
+    })
+
+    // Both paint_text runs must succeed even though canvas_static is emitted afterwards.
+    assert fb.runs.len() == 2u64
+    let t0 = run_text(w.slab.v.decl.bytes.view_of(), fb.runs[0u64])
+    let t1 = run_text(w.slab.v.decl.bytes.view_of(), fb.runs[1u64])
+    assert t0 == "hello " && t1 == "world"
+
+    // "hello " is 6 scalars * 10 pt = 60 pt, plus 2.0 pt slack = 62.0 pt.
+    let r0 = std.simd.f32x4.to_array(fb.runs[0u64].rect)
+    let r1 = std.simd.f32x4.to_array(fb.runs[1u64].rect)
+    assert r0[2] == 62.0
+    // "world" is 5 scalars * 10 pt = 50 pt, plus 2.0 pt slack = 52.0 pt.
+    assert r1[2] == 52.0
+    assert fb.runs[1u64].face == ui.FACE_BOLD
+
+    // Highlight quad (paint_rect) and dashed/strikethrough strokes (canvas_static) were emitted.
+    assert fb.quads.len() >= 1u64
+    assert fb.strokes.len() == 2u64
+    let m0 = std.simd.u32x4.to_array(fb.strokes[0u64].meta)
+    let m1 = std.simd.u32x4.to_array(fb.strokes[1u64].meta)
+    let saw_dash = (m0[0] & ui.CAP_DASH) != 0u32 || (m1[0] & ui.CAP_DASH) != 0u32
+    assert saw_dash
+}
+
+test "View.rich_text aligns mixed-size runs and inline-atom lines from run.y and skips canvas_static when plain" {
+    let w = ui.Scene.new<u64>(240.0, 100.0)
+    let app = RichApp { with_lines: false, mixed_sizes: true }
+
+    let fb = step_encode(mut w, app, |_s, mut v| {
+        let doc = ui.tokens.RichDoc.new()
+        let .Ok(s0) = doc.push_style(ui.tokens.TextStyle { size: ui.tokens.Pt64.from_pt(12), wrap: .NoWrap }) else { return }
+        let _ = doc.push_text("abc", s0)
+        // Tall inline atom (baseline 24 pt = 1536 Pt64) pushes the line baseline down to 24 pt.
+        let _ = doc.push_atom(ui.tokens.InlineAtom { id: 1u32, width: 640i64, height: 1792i64, baseline: 1536i64, style_ix: s0 })
+        let layout = ui.tokens.RichLayout.new()
+        let _ = ui.tokens.layout_rich(doc, 12800i64, test_measurer(), mut layout)
+
+        let empty_pal: [ui.Color; 0] = []
+        let empty_dec: [ui.RichDecoration; 0] = []
+        v.stack("box", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            assert v.rich_text("plain", doc, layout, 0.0, 0.0, white(), empty_pal, empty_dec)
+        })
+    })
+
+    // Line baseline is at 24 pt, text ascent is 12 pt => run.y is 12 pt (not line.y = 0 pt).
+    assert fb.runs.len() == 1u64
+    let r0 = std.simd.f32x4.to_array(fb.runs[0u64].rect)
+    assert r0[1] == 12.0
+    // No underlines or strikethroughs => zero strokes emitted.
+    assert fb.strokes.len() == 0u64
+}
+
+test "View.rich_text returns true on empty layout without emitting marks" {
+    let v = ui.View.new<u64>(16u64, 120.0, 60.0)
+    let doc = ui.tokens.RichDoc.new()
+    let layout = ui.tokens.RichLayout.new()
+    let empty_pal: [ui.Color; 0] = []
+    let empty_dec: [ui.RichDecoration; 0] = []
+    v.stack("g", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 60.0 } }, |mut v| {
+        assert v.rich_text("empty", doc, layout, 0.0, 0.0, white(), empty_pal, empty_dec)
+    })
+    assert v.decl.paint_texts.len() == 0u64
+    assert v.decl.paints.len() == 0u64
+}
+
+test "View.rich_text keeps paint_rect, paint_text, and canvas_static aligned inside padded containers with siblings" {
+    let w = ui.Scene.new<u64>(280.0, 140.0)
+    let app = RichApp { with_lines: true }
+
+    let fb = step_encode(mut w, app, |_s, mut v| {
+        let doc = ui.tokens.RichDoc.new()
+        let .Ok(s0) = doc.push_style(ui.tokens.TextStyle { size: ui.tokens.Pt64.from_pt(14), wrap: .NoWrap }) else { return }
+        let _ = doc.push_text("hello", s0)
+        let layout = ui.tokens.RichLayout.new()
+        let _ = ui.tokens.layout_rich(doc, 12800i64, test_measurer(), mut layout)
+
+        let palette: [ui.Color; 1] = [white()]
+        let decs: [ui.RichDecoration; 1] = [ui.RichDecoration {
+            start: 0u32,
+            len: 5u32,
+            bg: hl_bg(),
+            underline_color: accent(),
+            dashed: true,
+            dash_period: 6.0,
+            dash_duty: 0.5,
+        }]
+        v.col("padded", ui.Box { w: .Fixed { pt: 260.0 }, h: .Fixed { pt: 120.0 }, pad: ui.Insets.all(16.0) }, |mut v| {
+            v.spacer("hdr", .Fixed { pt: 200.0 }, .Fixed { pt: 20.0 })
+            assert v.rich_text("aligned", doc, layout, 4.0, 6.0, white(), palette, decs)
+        })
+    })
+
+    // Parent pad=(16, 16) + sibling spacer h=20 => stack origin is (16, 36).
+    // With origin=(4, 6), all three layers must share x=20.0 and y=42.0 (baseline at 42 + 12 = 54).
+    assert fb.runs.len() == 1u64
+    assert fb.strokes.len() == 1u64
+    let tr = std.simd.f32x4.to_array(fb.runs[0u64].rect)
+    let st_p0 = std.simd.f32x4.to_array(fb.strokes[0u64].ctrl)
+    let st_p2 = std.simd.f32x4.to_array(fb.strokes[0u64].end_w)
+    assert tr[0] == 20.0 && tr[1] == 42.0
+    assert st_p0[0] == 20.0 && st_p2[0] == 70.0
+    assert st_p0[1] == 56.5 && st_p2[1] == 56.5
+
+    // Highlight quad must also start at (20.0, 42.0) with width 50.0 (not unpadded 4.0, 6.0).
+    let found_hl = false
+    for qi in 0..fb.quads.len() {
+        let qr = std.simd.f32x4.to_array(fb.quads[qi].rect)
+        if qr[0] == 20.0 && qr[1] == 42.0 && qr[2] == 50.0 {
+            found_hl = true
+        }
+    }
+    assert found_hl
+}
+
+test "View.rich_text clips partial-overlap and cross-run decorations to exact byte sub-ranges" {
+    let w = ui.Scene.new<u64>(240.0, 100.0)
+    let app = RichApp { with_lines: true }
+
+    let fb = step_encode(mut w, app, |_s, mut v| {
+        let doc = ui.tokens.RichDoc.new()
+        let .Ok(s0) = doc.push_style(ui.tokens.TextStyle { size: ui.tokens.Pt64.from_pt(14), wrap: .Words }) else { return }
+        let .Ok(s1) = doc.push_style(ui.tokens.TextStyle { size: ui.tokens.Pt64.from_pt(14), weight: 700u16, wrap: .Words }) else { return }
+        // Run 0: "hello " [0..6) -> x=0..60; Run 1: "world" [6..11) -> x=60..110.
+        let _ = doc.push_text("hello ", s0)
+        let _ = doc.push_text("world", s1)
+        let layout = ui.tokens.RichLayout.new()
+        let _ = ui.tokens.layout_rich(doc, 12800i64, test_measurer(), mut layout)
+
+        let palette: [ui.Color; 2] = [white(), accent()]
+        // Decoration covers [3..8) ("lo wo"): tail half of run 0 (30..60) + head 2 chars of run 1 (60..80).
+        let decs: [ui.RichDecoration; 1] = [ui.RichDecoration {
+            start: 3u32,
+            len: 5u32,
+            bg: hl_bg(),
+            underline_color: accent(),
+            dashed: true,
+            strikethrough: true,
+        }]
+        v.stack("box", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+            assert v.rich_text("clipped", doc, layout, 0.0, 0.0, white(), palette, decs)
+        })
+    })
+
+    // Highlight quads must be clipped to [30, 60] and [60, 80], never overflowing to [0, 60] or [60, 110].
+    let hl_run0 = false
+    let hl_run1 = false
+    for qi in 0..fb.quads.len() {
+        let qr = std.simd.f32x4.to_array(fb.quads[qi].rect)
+        if qr[0] == 30.0 && qr[2] == 30.0 { hl_run0 = true }
+        if qr[0] == 60.0 && qr[2] == 20.0 { hl_run1 = true }
+        assert !(qr[0] == 0.0 && qr[2] == 60.0)
+        assert !(qr[0] == 60.0 && qr[2] == 50.0)
+    }
+    assert hl_run0 && hl_run1
+
+    // 2 runs x (1 underline + 1 strikethrough) = 4 clipped strokes: two on [30, 60] and two on [60, 80].
+    assert fb.strokes.len() == 4u64
+    let st_run0: u32 = 0u32
+    let st_run1: u32 = 0u32
+    for si in 0..fb.strokes.len() {
+        let p0 = std.simd.f32x4.to_array(fb.strokes[si].ctrl)
+        let p2 = std.simd.f32x4.to_array(fb.strokes[si].end_w)
+        if p0[0] == 30.0 && p2[0] == 60.0 { st_run0 += 1u32 }
+        if p0[0] == 60.0 && p2[0] == 80.0 { st_run1 += 1u32 }
+    }
+    assert st_run0 == 2u32 && st_run1 == 2u32
+}

@@ -931,6 +931,117 @@ test "TextDirection Auto/Ltr/Rtl reorders runs via UAX #9 W7/N1/N2/I2+L2, mirror
     assert warm_relayout(d_rtl, m, mut out) > 0u64
 }
 
+test "CJK Words wrapping enforces gyoto and gyomatsu kinsoku including cross-span and inline atoms" {
+    let m = unit_measurer() // 640 Pt64 (10 pt) per scalar
+
+    // 1. Plain CJK breaks between characters without spaces.
+    let d1 = ui.tokens.RichDoc.new()
+    let s0 = must_style(mut d1, ui.tokens.TextStyle { wrap: .Words })
+    must_text(mut d1, "你好世界测试", s0)
+    let out = ui.tokens.RichLayout.new()
+    must_layout(d1, 2560i64, m, mut out) // 40 pt = 4 CJK chars
+    assert out.lines.len() == 2u64
+    assert line_text(d1, out, 0u64) == "你好世界"
+    assert line_text(d1, out, 1u64) == "测试"
+
+    // 2. Gyoto-kinsoku (no-start): closing punctuation '。' stays attached to preceding char.
+    let d2 = ui.tokens.RichDoc.new()
+    let s2 = must_style(mut d2, ui.tokens.TextStyle { wrap: .Words })
+    must_text(mut d2, "你好世界。后", s2)
+    must_layout(d2, 2560i64, m, mut out) // 4 chars max; '界。' wraps together onto line 2
+    assert out.lines.len() == 2u64
+    assert line_text(d2, out, 0u64) == "你好世"
+    assert line_text(d2, out, 1u64) == "界。后"
+
+    // 3. Gyomatsu-kinsoku (no-end): opening bracket '《' cannot strand at line end.
+    let d3 = ui.tokens.RichDoc.new()
+    let s3 = must_style(mut d3, ui.tokens.TextStyle { wrap: .Words })
+    must_text(mut d3, "你好世《书》", s3)
+    must_layout(d3, 2560i64, m, mut out) // 4 chars max; '《书》' moves to line 2
+    assert out.lines.len() == 2u64
+    assert line_text(d3, out, 0u64) == "你好世"
+    assert line_text(d3, out, 1u64) == "《书》"
+
+    // 4. Cross-span kinsoku: styled span ending with CJK followed by another span starting with '，'.
+    let d4 = ui.tokens.RichDoc.new()
+    let sa = must_style(mut d4, ui.tokens.TextStyle { wrap: .Words, weight: 400u16 })
+    let sb = must_style(mut d4, ui.tokens.TextStyle { wrap: .Words, weight: 700u16 })
+    must_text(mut d4, "你好世界", sa)
+    must_text(mut d4, "，测试", sb)
+    must_layout(d4, 2560i64, m, mut out)
+    assert out.lines.len() == 2u64
+    assert line_text(d4, out, 0u64) == "你好世"
+    assert line_text(d4, out, 1u64) == "界，测试"
+
+    // 5. Inline atom obeys gyomatsu ('「' + atom stay together) and gyoto (atom + '」' stay together).
+    let d5 = ui.tokens.RichDoc.new()
+    let s5 = must_style(mut d5, ui.tokens.TextStyle { wrap: .Words })
+    must_text(mut d5, "你好世「", s5)
+    must_atom(mut d5, ui.tokens.InlineAtom { id: 9u32, width: 640i64, height: 1024i64, baseline: 768i64, style_ix: s5 })
+    must_text(mut d5, "」", s5)
+    must_layout(d5, 2560i64, m, mut out)
+    assert out.lines.len() == 2u64
+    assert line_text(d5, out, 0u64) == "你好世"
+    assert line_text(d5, out, 1u64) == "「[atom]」"
+}
+
+test "RichLayout.hit_test resolves LTR, RTL, CJK multi-byte scalars, inline atoms, and misses" {
+    let m = unit_measurer() // 640 Pt64 per scalar, 1024 Pt64 line height
+
+    // Empty layout always returns None.
+    let empty_doc = ui.tokens.RichDoc.new()
+    let empty_out = ui.tokens.RichLayout.new()
+    assert empty_out.hit_test(empty_doc, m, 0i64, 0i64) is .None
+
+    // Multi-line CJK + ASCII + inline atom layout.
+    let d = ui.tokens.RichDoc.new()
+    let s0 = must_style(mut d, ui.tokens.TextStyle { wrap: .Words })
+    must_text(mut d, "你好", s0)
+    must_atom(mut d, ui.tokens.InlineAtom { id: 77u32, width: 1280i64, height: 1024i64, baseline: 768i64, style_ix: s0 })
+    must_text(mut d, "\nab", s0)
+    let out = ui.tokens.RichLayout.new()
+    must_layout(d, 6400i64, m, mut out)
+    assert out.lines.len() == 2u64
+
+    // First CJK scalar '你' occupies x in [0, 640), bytes [0, 3).
+    let h0 = out.hit_test(d, m, 100i64, 200i64)
+    assert h0 is .Some(ui.tokens.RichHit { line: 0u32, byte_offset: 0u32, byte_len: 3u32, is_atom: false, .. })
+
+    // Second CJK scalar '好' occupies x in [640, 1280), bytes [3, 6).
+    let h1 = out.hit_test(d, m, 700i64, 200i64)
+    assert h1 is .Some(ui.tokens.RichHit { line: 0u32, byte_offset: 3u32, byte_len: 3u32, is_atom: false, .. })
+
+    // Inline atom occupies x in [1280, 2560).
+    let ha = out.hit_test(d, m, 1500i64, 200i64)
+    assert ha is .Some(ui.tokens.RichHit { line: 0u32, atom_id: 77u32, is_atom: true, .. })
+
+    // Line 2 'b' occupies x in [640, 1280), y in [1024, 2048), byte offset 8, len 1.
+    let hb = out.hit_test(d, m, 700i64, 1200i64)
+    assert hb is .Some(ui.tokens.RichHit { line: 1u32, byte_offset: 8u32, byte_len: 1u32, is_atom: false, .. })
+
+    // Outside y or x bounds returns None.
+    assert out.hit_test(d, m, 100i64, -1i64) is .None
+    assert out.hit_test(d, m, 100i64, 2048i64) is .None
+    assert out.hit_test(d, m, 5000i64, 200i64) is .None
+
+    // RTL paragraph linear run scan finds reordered runs accurately.
+    let dr = ui.tokens.RichDoc.new()
+    let sr = must_style(mut dr, ui.tokens.TextStyle { direction: .Rtl, wrap: .NoWrap })
+    must_text(mut dr, "ab", sr)
+    must_atom(mut dr, ui.tokens.InlineAtom { id: 42u32, width: 640i64, height: 1024i64, baseline: 768i64, style_ix: sr })
+    let rout = ui.tokens.RichLayout.new()
+    must_layout(dr, 3200i64, m, mut rout)
+    assert rout.lines.len() == 1u64 && rout.lines[0u64].rtl
+    let r0 = rout.runs[0u64]
+    let r1 = rout.runs[1u64]
+    let hr0 = rout.hit_test(dr, m, r0.x + 10i64, 100i64)
+    let hr1 = rout.hit_test(dr, m, r1.x + 10i64, 100i64)
+    assert hr0 is .Some(_) && hr1 is .Some(_)
+    let saw_atom = (hr0 is .Some(ui.tokens.RichHit { is_atom: true, atom_id: 42u32, .. }))
+        || (hr1 is .Some(ui.tokens.RichHit { is_atom: true, atom_id: 42u32, .. }))
+    assert saw_atom
+}
+
 namespace ui.tokens
 
 /// 24-byte prefix pushing the combined probe string past the 23-byte inline `str` threshold.

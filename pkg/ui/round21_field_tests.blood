@@ -586,3 +586,132 @@ test "sync_field_clipboard_out clears clipboard_dirty even when a non-zero host 
         assert !w.clipboard_dirty && w.host_clip is .Local
     }
 }
+
+@derive(Copy)
+priv struct ImeTargetApp {
+    use_custom: bool = false
+    in_memo: bool = false
+    custom_x: f32 = 88.0
+    custom_y: f32 = 44.0
+    sel_start: u32 = 5u32
+    sel_end: u32 = 7u32
+    focus_field: bool = false
+}
+
+@derive(Copy)
+priv enum ImeTargetMsg {
+    Noop
+}
+
+priv fn ime_target_draw(s: ImeTargetApp, mut v: ui.View<ImeTargetMsg>) {
+    v.col("root", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 140.0 } }, |mut v| {
+        if s.in_memo {
+            v.col_rev("memo_ed", 1u64, ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 80.0 } }, |mut v| {
+                v.spacer("ed", .Fixed { pt: 200.0 }, .Fixed { pt: 80.0 })
+                if s.use_custom {
+                    v.ime_target(ui.ImeCursor.at(ui.Rect.new(s.custom_x, s.custom_y, 2.0, 18.0), s.sel_start, s.sel_end))
+                }
+            })
+        } else {
+            v.spacer("ed", .Fixed { pt: 200.0 }, .Fixed { pt: 80.0 })
+            if s.use_custom {
+                v.ime_target(ui.ImeCursor.at(ui.Rect.new(s.custom_x, s.custom_y, 2.0, 18.0), s.sel_start, s.sel_end))
+            }
+        }
+    })
+}
+
+test "View.ime_target sets ShellCore.ime_cursor, clears when omitted, and survives enclosing col_rev memo" {
+    let w = ui.Scene.new<ImeTargetMsg>(240.0, 140.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let app = ImeTargetApp { use_custom: true }
+
+    // 1. Custom IME target activates ShellCore.ime_cursor with exact rect & UTF-16 range.
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, ime_target_draw)
+    assert sh.core.ime_cursor.active == 1u32
+    assert sh.core.ime_cursor.x == 88.0 && sh.core.ime_cursor.y == 44.0
+    assert sh.core.ime_cursor.sel_start == 5u32 && sh.core.ime_cursor.sel_end == 7u32
+
+    // 2. Omitting View.ime_target on the next frame clears custom_ime_cursor back to inactive.
+    app.use_custom = false
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, ime_target_draw)
+    assert sh.core.ime_cursor.active == 0u32
+
+    // 3. Inside View.col_rev with constant rev, View.ime_target poisons memo recording so a second
+    //    frame still encodes the active IME cursor instead of replaying an empty memo.
+    app.in_memo = true
+    app.use_custom = true
+    app.custom_x = 112.0
+    app.custom_y = 60.0
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, ime_target_draw)
+    assert sh.core.ime_cursor.active == 1u32 && sh.core.ime_cursor.x == 112.0
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, ime_target_draw)
+    assert sh.core.ime_cursor.active == 1u32 && sh.core.ime_cursor.x == 112.0 && sh.core.ime_cursor.y == 60.0
+}
+
+priv struct MultiLineImeApp {
+    doc: ui.SharedDocument
+    pane: ui.authority.Owner
+    read_only: bool = false
+    override_ime: bool = false
+}
+
+priv fn multiline_ime_draw(s: MultiLineImeApp, mut v: ui.View<ImeTargetMsg>) {
+    v.col("root", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fixed { pt: 140.0 } }, |mut v| {
+        v.editor("notes", "Notes", s.doc, s.pane)
+        if s.read_only && v.fields.len() > 0u64 {
+            v.fields[v.fields.len() - 1u64].read_only = true
+        }
+        if s.override_ime {
+            v.ime_target(ui.ImeCursor.at(ui.Rect.new(150.0, 72.0, 2.0, 20.0), 1u32, 1u32))
+        }
+    })
+}
+
+priv fn multiline_ime_on(mut _s: MultiLineImeApp, move _m: ImeTargetMsg, move cmds: ui.Cmds<ImeTargetMsg>) -> ui.Cmds<ImeTargetMsg> {
+    cmds
+}
+
+test "Focused multiline View.editor activates IME cursor and yields to explicit View.ime_target" {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("doc"), "a\u{1F600}b\nline2", ui.doc.HistoryLimit { edits: 8u64, bytes: 256u64 }, 4u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = doc.mount(ui.key("pane"), 1u64) else {
+        assert false
+        return
+    }
+    let rev = doc.doc.rev()
+    // Byte offset 5 is right after "a" (1B) + U+1F600 (4B) => UTF-16 offset 3.
+    assert doc.position(pane, rev, ui.doc.Selection { anchor: 5u64, caret: 5u64 }, 0.0)
+    let app = MultiLineImeApp { doc: move doc, pane }
+    let w = ui.Scene.new<ImeTargetMsg>(240.0, 140.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+
+    // Unfocused multiline editor leaves IME inactive.
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, multiline_ime_draw)
+    assert sh.core.ime_cursor.active == 0u32
+
+    // Focusing activates shown.ime_cursor with UTF-16 selection offsets.
+    w.input_with(mut app, ui.Input.Focus { id: ui.key("root").child("notes") }, multiline_ime_draw, multiline_ime_on)
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, multiline_ime_draw)
+    assert sh.core.ime_cursor.active == 1u32
+    assert sh.core.ime_cursor.sel_start == 3u32 && sh.core.ime_cursor.sel_end == 3u32
+
+    // Explicit View.ime_target takes precedence over shown.ime_cursor.
+    app.override_ime = true
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, multiline_ime_draw)
+    assert sh.core.ime_cursor.active == 1u32
+    assert sh.core.ime_cursor.x == 150.0 && sh.core.ime_cursor.y == 72.0
+
+    // Read-only multiline editor disables IME when no explicit View.ime_target is set.
+    app.override_ime = false
+    app.read_only = true
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, multiline_ime_draw)
+    assert sh.core.ime_cursor.active == 0u32
+}

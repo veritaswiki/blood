@@ -77,8 +77,12 @@ priv fn input_meta_from_host(ev: HostEvent, now_ns: u64) -> InputMeta {
     let time_ns = if ev.t_ns != 0u64 { ev.t_ns } else { now_ns }
     if ev.kind == EV_DOWN || ev.kind == EV_UP {
         InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns }
-    } else if ev.kind == EV_MOVE || ev.kind == EV_SCROLL || ev.kind == EV_MAGNIFY {
+    } else if ev.kind == EV_MOVE {
         InputMeta { button: button_from_mods(ev.mods), mods: mac_mods(ev.mods), time_ns }
+    } else if ev.kind == EV_SCROLL || ev.kind == EV_MAGNIFY {
+        // Wheel and magnify phases occupy the same wire bits as pointer buttons on
+        // purpose, so never decode them as a button.  Keep only modifier bits here.
+        InputMeta { mods: mac_mods(ev.mods), time_ns }
     } else if ev.kind == EV_KEY {
         InputMeta { mods: mac_mods(ev.mods), time_ns, repeat: (ev.mods & MOD_REPEAT) != 0u32 }
     } else if ev.kind == EV_TEXT {

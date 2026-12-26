@@ -45,6 +45,25 @@ priv fn rich_span_overlaps(a_start: u32, a_len: u32, b_start: u32, b_len: u32) -
     a_start.to_u64() < b_end && b_start.to_u64() < a_end
 }
 
+@inline
+@budget(max_heap_allocs: 0)
+priv fn rich_decoration_x(
+    run_start: u32,
+    run_len: u32,
+    dec_start: u32,
+    dec_len: u32,
+    run_x: f32,
+    run_w: f32,
+) -> (f32, f32) {
+    let run_end = run_start.to_u64() + run_len.to_u64()
+    let dec_end = dec_start.to_u64() + dec_len.to_u64()
+    let lo = if run_start.to_u64() > dec_start.to_u64() { run_start.to_u64() } else { dec_start.to_u64() }
+    let hi = if run_end < dec_end { run_end } else { dec_end }
+    let start_ratio = (lo - run_start.to_u64()).to_f32() / run_len.to_f32()
+    let end_ratio = (hi - run_start.to_u64()).to_f32() / run_len.to_f32()
+    (run_x + run_w * start_ratio, run_x + run_w * end_ratio)
+}
+
 /// Emits a laid-out `ui.tokens.RichDoc` into the currently open group using three layers:
 /// 1) Background highlights via `View.paint_rect`,
 /// 2) Positioned text runs via `View.paint_text` (emitted before any child node so `View.paint_group` succeeds),
@@ -92,9 +111,10 @@ pub fn View.rich_text<Msg>(
         for di in 0..decorations.len {
             let dec: ui.RichDecoration = decorations[di]
             if !rich_span_overlaps(r.byte_start, r.byte_len, dec.start, dec.len) { continue }
+            let (dec_x0, dec_x1) = rich_decoration_x(r.byte_start, r.byte_len, dec.start, dec.len, rx, rw)
             if dec.bg.a > 0.0 {
                 let _ = v.paint_rect(ui.PaintRect {
-                    at: ui.Rect.new(rx, ry, rw, rh)
+                    at: ui.Rect.new(dec_x0, ry, dec_x1 - dec_x0, rh)
                     fill: dec.bg
                     radius: 2.0
                 })
@@ -180,6 +200,7 @@ pub fn View.rich_text<Msg>(
                 for di in 0..decorations.len {
                     let dec: ui.RichDecoration = decorations[di]
                     if !rich_span_overlaps(r.byte_start, r.byte_len, dec.start, dec.len) { continue }
+                    let (dec_x0, dec_x1) = rich_decoration_x(r.byte_start, r.byte_len, dec.start, dec.len, rx, rw)
                     if dec.underline_color.a > 0.0 {
                         let st = ui.canvas.StrokeStyle {
                             width: 1.5
@@ -188,11 +209,11 @@ pub fn View.rich_text<Msg>(
                             dash_duty: if dec.dashed { dec.dash_duty } else { 1.0 }
                             caps: if dec.dashed { ui.CAP_DASH } else { 0u32 }
                         }
-                        ctx.line(ui.canvas.Pt.new(rx, base_y + 2.5), ui.canvas.Pt.new(rx + rw, base_y + 2.5), st)
+                        ctx.line(ui.canvas.Pt.new(dec_x0, base_y + 2.5), ui.canvas.Pt.new(dec_x1, base_y + 2.5), st)
                     }
                     if dec.strikethrough {
                         let st = ui.canvas.StrokeStyle { width: 1.0, ink }
-                        ctx.line(ui.canvas.Pt.new(rx, mid_y), ui.canvas.Pt.new(rx + rw, mid_y), st)
+                        ctx.line(ui.canvas.Pt.new(dec_x0, mid_y), ui.canvas.Pt.new(dec_x1, mid_y), st)
                     }
                 }
             }

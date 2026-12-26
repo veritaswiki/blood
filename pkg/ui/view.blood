@@ -2471,6 +2471,10 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
 @budget(max_heap_allocs: 0)
 pub fn View.ime_target<Msg>(mut v: ui.View<Msg>, cursor: ui.ImeCursor) {
     v.decl.custom_ime_cursor = cursor
+    // IME state is an external side effect of the frame, not replayable view output.
+    // Poison the memo path so a replay cannot restore a stale inactive cursor.
+    v.memo.recording = .None
+    v.memo_poisoned = true
 }
 
 /// Declares a single-line text field bound to caller-owned `ui.TextField` `f`.

@@ -70,7 +70,12 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 // On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
 // matching system headers were present above, so headless links never require desktop -dev libs.
 // Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
-#if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__ELF__) && defined(__clang__)
+#  define UI_LINUX_DEP_LIB_STR2(x) #x
+#  define UI_LINUX_DEP_LIB_STR(x) UI_LINUX_DEP_LIB_STR2(x)
+#  define UI_LINUX_DEP_LIB(lib) \
+     _Pragma(UI_LINUX_DEP_LIB_STR(comment(lib, lib)))
+#elif defined(__ELF__) && defined(__GNUC__)
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
 #else

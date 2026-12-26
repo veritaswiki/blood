@@ -3429,6 +3429,114 @@ test "staged drag-clear leave probe ignores a Touches re-entry and a hovering mo
     assert count_ev(app_f, 1u8, 4u8) == 1u64 && wf.eph.input_hover is .None
 }
 
+@derive(Copy)
+priv struct MagnifyApp {
+    hits: u32 = 0u32
+    last_delta: f32 = 0.0
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    last_phase: ui.ScrollPhase = ui.ScrollPhase.None
+    last_cmd: bool = false
+    pass_events: bool = false
+}
+
+@derive(Copy)
+priv enum MagnifyMsg {
+    Pinched { delta: f32, x: f32, y: f32, phase: ui.ScrollPhase, cmd: bool }
+}
+
+priv fn magnify_app_draw(s: MagnifyApp, mut v: ui.View<MagnifyMsg>) {
+    let pass = s.pass_events
+    v.stack("root", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 120.0 } }, |mut v| {
+        v.spacer("pad", .Fixed { pt: 20.0 }, .Fixed { pt: 10.0 })
+        v.stack("canvas", ui.Box { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 80.0 } }, |mut _v| {})
+        v.on_input(|move e: ui.InputEvent| -> ui.Reply<MagnifyMsg> {
+            match e.kind {
+                ui.InputKind.Magnify { delta, phase } => {
+                    if pass {
+                        ui.Reply<MagnifyMsg>.Pass
+                    } else {
+                        ui.Reply<MagnifyMsg>.Send(MagnifyMsg.Pinched {
+                            delta
+                            x: e.x
+                            y: e.y
+                            phase
+                            cmd: e.mods.cmd
+                        })
+                    }
+                }
+                _ => ui.Reply<MagnifyMsg>.Pass
+            }
+        })
+    })
+}
+
+priv fn magnify_app_on(mut s: MagnifyApp, move msg: MagnifyMsg, move cmds: ui.Cmds<MagnifyMsg>) -> ui.Cmds<MagnifyMsg> {
+    match msg {
+        MagnifyMsg.Pinched { delta, x, y, phase, cmd } => {
+            s.hits += 1u32
+            s.last_delta = delta
+            s.last_x = x
+            s.last_y = y
+            s.last_phase = phase
+            s.last_cmd = cmd
+        }
+    }
+    cmds
+}
+
+test "HostEvent EV_MAGNIFY decodes Q16 delta and phase, and Input.Magnify routes to on_input" {
+    // Q16 positive, negative, and zero deltas with phase + Cmd modifier bits.
+    let mods_changed = 1u32 | (ui.engine.WHEEL_PHASE_CHANGED << ui.engine.WHEEL_PHASE_SHIFT)
+    let ev_pos = ui.engine.HostEvent { kind: ui.engine.EV_MAGNIFY, mods: mods_changed, a: 16384, b: ui.engine.WHEEL_PHASE_CHANGED.to_i32(), t_ns: 42u64 }
+    match ui.engine.HostEvent.input(ev_pos, 55.0, 35.0) {
+        .Some(ui.Input.Magnify { x, y, delta, phase }) => {
+            assert x == 55.0 && y == 35.0 && delta == 0.25 && phase is .Changed
+        }
+        _ => assert false
+    }
+
+    let mods_ended = ui.engine.WHEEL_PHASE_ENDED << ui.engine.WHEEL_PHASE_SHIFT
+    let ev_neg = ui.engine.HostEvent { kind: ui.engine.EV_MAGNIFY, mods: mods_ended, a: -8192, b: ui.engine.WHEEL_PHASE_ENDED.to_i32(), t_ns: 43u64 }
+    match ui.engine.HostEvent.input(ev_neg, 12.0, 24.0) {
+        .Some(ui.Input.Magnify { x, y, delta, phase }) => {
+            assert x == 12.0 && y == 24.0 && delta == -0.125 && phase is .Ended
+        }
+        _ => assert false
+    }
+
+    let ev_zero = ui.engine.HostEvent { kind: ui.engine.EV_MAGNIFY, mods: 0u32, a: 0, b: 0, t_ns: 44u64 }
+    match ui.engine.HostEvent.input(ev_zero, 1.0, 2.0) {
+        .Some(ui.Input.Magnify { x, y, delta, phase }) => {
+            assert x == 1.0 && y == 2.0 && delta == 0.0 && phase is .None
+        }
+        _ => assert false
+    }
+
+    // Route through WindowHost + route_event_step_with -> on_input; phase bits must not leak into button.
+    provide { ui.WindowHost } {
+        let w = ui.Scene.new<MagnifyMsg>(200.0, 120.0)
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let app = MagnifyApp {}
+        let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, magnify_app_draw)
+        let ev_move = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: 55 * 16, b: 35 * 16, t_ns: 41u64 }
+        let _ = ui.engine.route_event_step_with(mut sh, ev_move, mut w, mut app, magnify_app_draw, magnify_app_on)
+        let _ = ui.engine.route_event_step_with(mut sh, ev_pos, mut w, mut app, magnify_app_draw, magnify_app_on)
+        assert app.hits == 1u32
+        assert app.last_delta == 0.25
+        assert app.last_x == 55.0 && app.last_y == 35.0
+        assert app.last_phase is .Changed
+        assert app.last_cmd
+
+        // Passing Magnify falls through cleanly to Idle.
+        app.pass_events = true
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, magnify_app_draw)
+        let _ = ui.engine.route_event_step_with(mut sh, ev_neg, mut w, mut app, magnify_app_draw, magnify_app_on)
+        assert app.hits == 1u32
+    }
+}
+
 namespace ui.engine
 priv fn disarm_synthetic_window(handle: u64) -> ui.Window {
     let sh = ui.Window.headless(ui.tokens.Theme.Dark)

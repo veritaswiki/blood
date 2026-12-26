@@ -237,6 +237,7 @@ static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
 _Static_assert(((UI_BUTTON_MIDDLE << UI_BUTTON_SHIFT) & ~UI_BUTTON_MASK) == 0u, "UI_BUTTON_* range");
+_Static_assert((UI_WHEEL_PHASE_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_WHEEL_PHASE_MASK/UI_MOD_* overlap");
 
 static void finish_close_shell(MacShell *s);
 
@@ -3354,6 +3355,41 @@ static uint64_t blood_ui_poll_impl(
                                 .mods = pack_wheel_mods(e.modifierFlags, e.phase, e.momentumPhase, precise),
                                 .a = (int32_t)lround(e.scrollingDeltaX * unit),
                                 .b = (int32_t)lround(e.scrollingDeltaY * unit),
+                                .t_ns = ts,
+                            });
+                        }
+                    } else if (t == NSEventTypeMagnify) {
+                        NSView *hit_v = (overlay_active || has_sibling) ? shell_hit_view(dst, e.locationInWindow) : nil;
+                        bool over_overlay = overlay_active && hit_v == dst->overlay_metal_view;
+                        bool hit_sibling = !over_overlay && has_sibling && hosted_sibling_for_view(dst, hit_v);
+                        if (hit_sibling) {
+                            end_shell_borrow(dst);
+                            dst = NULL;
+                            tl_live_poll.in_appkit_send = true;
+                            [NSApp sendEvent:e];
+                            tl_live_poll.in_appkit_send = false;
+                        } else {
+                            if (dst->metal_view) {
+                                dst->pointer_on_sibling = false;
+                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                inbox_push(dst, (HostEvent){
+                                    .kind = 3u,
+                                    .mods = translate_mods(e.modifierFlags),
+                                    .a = (int32_t)lround(pt.x * inv_ui * 16.0),
+                                    .b = (int32_t)lround(pt.y * inv_ui * 16.0),
+                                    .t_ns = ts,
+                                });
+                            }
+                            uint32_t phase = encode_scroll_phase(e.phase);
+                            double mag_q16 = e.magnification * 65536.0;
+                            if (!isfinite(mag_q16)) mag_q16 = 0.0;
+                            if (mag_q16 > 2147483647.0) mag_q16 = 2147483647.0;
+                            if (mag_q16 < -2147483648.0) mag_q16 = -2147483648.0;
+                            inbox_push(dst, (HostEvent){
+                                .kind = UI_EV_MAGNIFY,
+                                .mods = translate_mods(e.modifierFlags) | ((phase << UI_WHEEL_PHASE_SHIFT) & UI_WHEEL_PHASE_MASK),
+                                .a = (int32_t)lround(mag_q16),
+                                .b = (int32_t)phase,
                                 .t_ns = ts,
                             });
                         }

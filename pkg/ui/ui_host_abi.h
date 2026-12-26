@@ -67,6 +67,11 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// Trackpad pinch/magnify gesture: mods carries UI_MOD_* in bits 0..3 and UI_WHEEL_PHASE_* in
+// bits 16..18 (reusing UI_WHEEL_PHASE_SHIFT / UI_WHEEL_PHASE_MASK); a carries magnification
+// delta in Q16 fixed-point (delta * 65536.0); b carries UI_WHEEL_PHASE_*.
+// Matches ui.engine.EV_MAGNIFY in pkg/ui/window/core.blood.
+#define UI_EV_MAGNIFY     20u
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.

@@ -73,8 +73,8 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #if defined(__ELF__) && defined(__clang__)
 #  define UI_LINUX_DEP_LIB_STR2(x) #x
 #  define UI_LINUX_DEP_LIB_STR(x) UI_LINUX_DEP_LIB_STR2(x)
-#  define UI_LINUX_DEP_LIB(lib) \
-     _Pragma(UI_LINUX_DEP_LIB_STR(comment(lib, lib)))
+#  define UI_LINUX_DEP_LIB(name) \
+     _Pragma(UI_LINUX_DEP_LIB_STR(comment(lib, name)))
 #elif defined(__ELF__) && defined(__GNUC__)
 #  define UI_LINUX_DEP_LIB(lib) \
      __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")

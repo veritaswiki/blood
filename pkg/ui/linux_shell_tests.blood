@@ -111,7 +111,7 @@ test "LinuxShell supports SurfaceMode with Wayland/X11 markers and fail-closed E
         let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
         let proto: str = std.sys.Fs.read_text("pkg/ui/linux/protocols_linux.c")?
         assert shell.contains("fn Window.open(")
-        assert h.contains("#  if defined(UI_LINUX_HAS_SHELL) && __has_include(<wayland-util.h>)")
+        assert h.contains("#  if !defined(UI_LINUX_HAS_WAYLAND_PROTO) && defined(UI_LINUX_HAS_SHELL) && UI_LINUX_HAS_SHELL && __has_include(<wayland-util.h>)")
         assert proto.contains("#if UI_LINUX_HAS_WAYLAND_PROTO && UI_LINUX_HAS_SHELL")
         assert proto.contains("UI_LINUX_DEP_LIB(\"wayland-client\");")
         assert !sh_h.contains("#define UI_WINDOW_STANDARD")
@@ -8426,5 +8426,63 @@ int main(void) {
         assert ran.status is .Code(0)
         assert ran.stderr.contains("ui wgpu: a frame is too large")
         assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
+    }
+}
+
+test "ui_linux.h compiles UI_LINUX_DEP_LIB under -fno-gnu-inline-asm and honors explicit UI_LINUX_HAS_*=0 overrides" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("ui_linux_no_asm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // 1. UI_LINUX_DEP_LIB compiles cleanly under external-package flags (-fno-gnu-inline-asm
+        //    -fno-asm-blocks -fno-autolink) and still emits the ELF .deplibs entry.
+        let c_dep: str = td.join("deplib.c")?
+        let o_dep: str = td.join("deplib.o")?
+        std.sys.write_text(
+            c_dep,
+            "#include \"pkg/ui/linux/ui_linux.h\"\nUI_LINUX_DEP_LIB(\"harfbuzz\");\nint ui_linux_deplib_probe(void) { return 0; }\n",
+        )?
+        let built_dep = run([
+            cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-fno-gnu-inline-asm", "-fno-asm-blocks", "-fno-autolink",
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/linux", "-Ipkg/ui/mac",
+            "-c", c_dep, "-o", o_dep.clone(),
+        ])?
+        assert built_dep.status is std.sys.Exit.Code { code: 0 }
+        let obj_bytes = std.sys.Fs.read(o_dep)?
+        let saw_deplib_name = false
+        let needle = std.bytes.of_str("harfbuzz")
+        if obj_bytes.len() >= needle.len() {
+            for i in 0..(obj_bytes.len() - needle.len() + 1u64) {
+                let matched = for j in 0..needle.len() {
+                    if obj_bytes[i + j] != needle[j] { break false }
+                } else { true }
+                if matched {
+                    saw_deplib_name = true
+                    break
+                }
+            }
+        }
+        assert saw_deplib_name
+
+        // 2. Explicit -DUI_LINUX_HAS_*=0 overrides disable all dependent feature probes cleanly
+        //    without -Wmacro-redefined warnings even when desktop/text headers exist on the host.
+        let c_ovr: str = td.join("override.c")?
+        let o_ovr: str = td.join("override.o")?
+        std.sys.write_text(
+            c_ovr,
+            "#include \"pkg/ui/linux/ui_linux.h\"\n#if UI_LINUX_HAS_SHELL || UI_LINUX_HAS_WAYLAND_PROTO || UI_LINUX_HAS_ATSPI || UI_LINUX_HAS_TEXT_INPUT || UI_LINUX_HAS_WGPU || UI_LINUX_HAS_TEXT\n#error override failed\n#endif\nint ui_linux_override_probe(void) { return 0; }\n",
+        )?
+        let built_ovr = run([
+            cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-fno-gnu-inline-asm", "-fno-asm-blocks", "-fno-autolink",
+            "-DUI_LINUX_HAS_SHELL=0", "-DUI_LINUX_HAS_WGPU=0",
+            "-DUI_LINUX_HAS_TEXT=0", "-DUI_LINUX_HAS_ATSPI=0",
+            "-I.", "-Ipkg/ui", "-Ipkg/ui/linux", "-Ipkg/ui/mac",
+            "-I/usr/include/freetype2", "-I/usr/include/harfbuzz",
+            "-c", c_ovr, "-o", o_ovr,
+        ])?
+        assert built_ovr.status is std.sys.Exit.Code { code: 0 }
     }
 }

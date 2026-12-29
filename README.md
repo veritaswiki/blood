@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/veritaswiki/blood.svg)](https://bloodpkg.org/pkg/veritaswiki/blood/)
+
 <div align="center">
 
 <img src="docs/assets/blood.svg" alt="Blood" width="320">
